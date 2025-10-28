@@ -1,0 +1,111 @@
+Estructura de carpetas del proyecto
+cd /opt/spark
+sudo mkdir -p app data output
+sudo chmod -R 777 /opt/spark/app /opt/spark/data /opt/spark/output
+
+
+/opt/spark/app     → donde pondrás los scripts .py
+/opt/spark/data    → donde guardarás el CSV de accidentes
+/opt/spark/output  → donde Spark guardará los resultados
+
+Archivo del procesamiento batch
+
+nano /opt/spark/app/batch_accidentes_spark.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, count, avg
+
+# Crear sesión de Spark
+spark = SparkSession.builder.appName("AnalisisBatchAccidentes").getOrCreate()
+
+# 1 Cargar dataset
+df = spark.read.csv("/opt/spark/data/accidentes.csv", header=True, inferSchema=True)
+df = df.dropna()
+
+print("=== Vista general del dataset ===")
+df.show(5)
+
+print("=== Estadísticas descriptivas ===")
+df.describe(["num_vehiculos", "latitud", "longitud"]).show()
+
+print("=== Accidentes por zona ===")
+df.groupBy("zona").count().orderBy(col("count").desc()).show()
+
+print("=== Accidentes por gravedad ===")
+df.groupBy("gravedad").count().show()
+
+print("=== Promedio de vehículos por gravedad ===")
+df.groupBy("gravedad").agg(avg("num_vehiculos").alias("promedio_vehiculos")).show()
+
+print("=== Zona con más accidentes ===")
+df.groupBy("zona").count().orderBy(col("count").desc()).limit(1).show()
+
+# Guardar resultados
+df.groupBy("zona", "gravedad").count().write.mode("overwrite").csv("/opt/spark/output/resultados_batch.csv")
+
+spark.stop()
+
+
+Archivo del procesamiento streaming
+
+spark-submit /opt/spark/app/batch_accidentes_spark.py
+
+nano /opt/spark/app/streaming_accidentes_spark.py
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, avg, count
+from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
+
+spark = SparkSession.builder \
+    .appName("StreamingAccidentesKafka") \
+    .getOrCreate()
+
+# Definir el esquema del JSON que llega desde Kafka
+schema = StructType([
+    StructField("id", StringType(), True),
+    StructField("fecha", StringType(), True),
+    StructField("hora", StringType(), True),
+    StructField("zona", StringType(), True),
+    StructField("gravedad", StringType(), True),
+    StructField("latitud", DoubleType(), True),
+    StructField("longitud", DoubleType(), True),
+    StructField("num_vehiculos", IntegerType(), True)
+])
+
+# 1️⃣ Leer datos desde Kafka
+df_kafka = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", "accidentes") \
+    .load()
+
+# 2️⃣ Convertir los mensajes a JSON
+df_accidentes = df_kafka.selectExpr("CAST(value AS STRING)") \
+    .select(from_json(col("value"), schema).alias("data")) \
+    .select("data.*")
+
+# 3️⃣ Calcular estadísticas
+conteo = df_accidentes.groupBy("zona", "gravedad").count()
+promedio = df_accidentes.groupBy("zona").agg(avg("num_vehiculos").alias("promedio_vehiculos"))
+
+# 4️⃣ Mostrar resultados en consola
+query1 = conteo.writeStream.outputMode("complete").format("console").start()
+query2 = promedio.writeStream.outputMode("complete").format("console").start()
+
+query1.awaitTermination()
+query2.awaitTermination()
+
+cd ~/kafka_2.13-4.1.0
+bin/zookeeper-server-start.sh config/zookeeper.properties &
+bin/kafka-server-start.sh config/server.properties &
+
+bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic accidentes --partitions 1 --replication-factor 1
+
+spark-submit /opt/spark/app/streaming_accidentes_spark.py
+
+cd ~/kafka_2.13-4.1.0
+bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic accidentes
+
+
+{"id": "1", "fecha": "2025-10-28", "hora": "18:10", "zona": "Norte", "gravedad": "Leve", "latitud": 10.98, "longitud": -74.78, "num_vehiculos": 2}
+{"id": "2", "fecha": "2025-10-28", "hora": "18:11", "zona": "Sur", "gravedad": "Grave", "latitud": 10.99, "longitud": -74.80, "num_vehiculos": 3}
